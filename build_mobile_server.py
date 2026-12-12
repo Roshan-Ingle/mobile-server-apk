@@ -119,8 +119,8 @@ def main():
         manifest_xml = """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.onebit.mobileserver"
-    android:versionCode="2"
-    android:versionName="2.0.0">
+    android:versionCode="3"
+    android:versionName="2.0.1">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -186,8 +186,8 @@ def main():
             "--java", str(gen_java),
             "--min-sdk-version", "24",
             "--target-sdk-version", str(target_sdk),
-            "--version-code", "2",
-            "--version-name", "2.0.0",
+            "--version-code", "3",
+            "--version-name", "2.0.1",
             "--auto-add-overlay",
             str(compiled_res),
         ])
