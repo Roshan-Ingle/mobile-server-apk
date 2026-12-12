@@ -86,36 +86,39 @@ public class TunnelManager {
     }
 
     public static String[] createBrowserLoginSession() throws Exception {
-        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
-        kpg.initialize(2048);
-        KeyPair kp = kpg.generateKeyPair();
-        String pubB64 = Base64.encodeToString(kp.getPublic().getEncoded(), Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
-        String callback = "https://login.cloudflareaccess.org/" + pubB64;
+        // Matches official cloudflared token/transfer.go: 32-byte key, URL-safe base64 WITH '=' padding
+        byte[] keyBytes = new byte[32];
+        new SecureRandom().nextBytes(keyBytes);
+        String tokenKey = Base64.encodeToString(keyBytes, Base64.URL_SAFE | Base64.NO_WRAP);
+        String callback = "https://login.cloudflareaccess.org/" + tokenKey;
         String loginUrl = "https://dash.cloudflare.com/argotunnel?aud=&callback=" + URLEncoder.encode(callback, "UTF-8");
-        String transferUrl = "https://login.cloudflareaccess.org/transfer/" + pubB64;
-        return new String[]{loginUrl, transferUrl};
+        // For tunnel login (shouldEncrypt=false), cloudflared polls baseStoreURL + tokenKey directly (NO /transfer/)
+        return new String[]{loginUrl, callback};
     }
 
-    public static String pollBrowserLoginCert(String transferUrl, int maxSeconds) {
+    public static String pollBrowserLoginCert(String pollUrl, int maxSeconds) {
         long deadline = System.currentTimeMillis() + (maxSeconds * 1000L);
         while (System.currentTimeMillis() < deadline) {
             try {
-                HttpURLConnection conn = (HttpURLConnection) new URL(transferUrl).openConnection();
+                HttpURLConnection conn = (HttpURLConnection) new URL(pollUrl).openConnection();
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(8000);
-                conn.setReadTimeout(8000);
-                if (conn.getResponseCode() == 200) {
+                conn.setRequestProperty("User-Agent", "cloudflared/2025.11.0");
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(45000); // Cloudflare loginhelper uses long-polling
+                int code = conn.getResponseCode();
+                if (code == 200) {
                     String body = readAll(conn.getInputStream());
-                    if (body != null && body.contains("BEGIN")) {
-                        conn.disconnect();
+                    conn.disconnect();
+                    if (body != null && !body.trim().isEmpty()) {
                         return body;
                     }
+                } else {
+                    conn.disconnect();
                 }
-                conn.disconnect();
             } catch (Exception ignored) {
             }
             try {
-                Thread.sleep(2000);
+                Thread.sleep(1500);
             } catch (InterruptedException e) {
                 break;
             }
