@@ -6,12 +6,11 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 
 import java.io.BufferedReader;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
@@ -27,9 +26,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class LocalHttpServer {
+    public interface LogCallback {
+        void onLog(String line);
+    }
+
     private final Context context;
     private final Uri treeUri;
     private final int port;
+    private final LogCallback logger;
     private volatile boolean running = false;
     private ServerSocket serverSocket;
     private ExecutorService pool;
@@ -66,17 +70,25 @@ public class LocalHttpServer {
         MIME.put("wasm", "application/wasm");
     }
 
-    public LocalHttpServer(Context context, Uri treeUri, int port) {
+    public LocalHttpServer(Context context, Uri treeUri, int port, LogCallback logger) {
         this.context = context.getApplicationContext();
         this.treeUri = treeUri;
         this.port = port;
+        this.logger = logger;
+    }
+
+    private void log(String msg) {
+        if (logger != null) logger.onLog("[http] " + msg);
     }
 
     public void start() throws IOException {
         if (running) return;
-        serverSocket = new ServerSocket(port, 50, InetAddress.getByName("0.0.0.0"));
+        serverSocket = new ServerSocket();
+        serverSocket.setReuseAddress(true);
+        serverSocket.bind(new InetSocketAddress("0.0.0.0", port), 50);
         running = true;
         pool = Executors.newCachedThreadPool();
+        log("Listening on 0.0.0.0:" + port);
         pool.execute(() -> {
             while (running) {
                 try {
@@ -84,7 +96,7 @@ public class LocalHttpServer {
                     pool.execute(() -> handleClient(client));
                 } catch (IOException e) {
                     if (running) {
-                        // Ignore transient accept errors while shutting down
+                        log("Accept error: " + e.getMessage());
                     }
                 }
             }
@@ -104,18 +116,18 @@ public class LocalHttpServer {
     }
 
     private void handleClient(Socket socket) {
+        OutputStream out = null;
         try {
-            socket.setSoTimeout(15000);
+            socket.setSoTimeout(20000);
             BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
-            OutputStream out = socket.getOutputStream();
+            out = socket.getOutputStream();
 
             String requestLine = reader.readLine();
             if (requestLine == null || requestLine.isEmpty()) return;
 
-            // Drain headers
             String line;
             while ((line = reader.readLine()) != null && !line.isEmpty()) {
-                // skip
+                // drain headers
             }
 
             String[] parts = requestLine.split(" ");
@@ -140,8 +152,15 @@ public class LocalHttpServer {
             }
 
             boolean headOnly = "HEAD".equals(method);
-            servePath(out, decodedPath, headOnly);
-        } catch (Exception ignored) {
+            servePath(out, rawTarget, decodedPath, headOnly);
+        } catch (Exception e) {
+            log("Request error: " + e.getMessage());
+            if (out != null) {
+                try {
+                    sendText(out, 500, "Internal Server Error", "Server error: " + e.getMessage());
+                } catch (Exception ignored) {
+                }
+            }
         } finally {
             try {
                 socket.close();
@@ -166,7 +185,7 @@ public class LocalHttpServer {
         }
     }
 
-    private void servePath(OutputStream out, String path, boolean headOnly) throws IOException {
+    private void servePath(OutputStream out, String rawPath, String path, boolean headOnly) throws IOException {
         String rootId = DocumentsContract.getTreeDocumentId(treeUri);
         String clean = path;
         while (clean.startsWith("/")) clean = clean.substring(1);
@@ -181,6 +200,7 @@ public class LocalHttpServer {
                 if (seg.isEmpty()) continue;
                 DocEntry child = findChild(currentId, seg);
                 if (child == null) {
+                    log("404 /" + clean);
                     sendText(out, 404, "Not Found", "404 Not Found: /" + clean);
                     return;
                 }
@@ -190,15 +210,28 @@ public class LocalHttpServer {
         }
 
         if (currentEntry.isDir) {
+            if (!clean.isEmpty() && !rawPath.endsWith("/")) {
+                String loc = rawPath + "/";
+                String headers = "HTTP/1.1 301 Moved Permanently\r\n"
+                        + "Location: " + loc + "\r\n"
+                        + "Content-Length: 0\r\n"
+                        + "Connection: close\r\n\r\n";
+                out.write(headers.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                return;
+            }
             DocEntry indexFile = findChild(currentId, "index.html");
             if (indexFile != null && !indexFile.isDir) {
+                log("200 /" + (clean.isEmpty() ? "index.html" : clean + "/index.html"));
                 streamDoc(out, indexFile, headOnly);
                 return;
             }
+            log("200 DIR /" + clean);
             sendDirectoryListing(out, currentId, clean.isEmpty() ? "/" : "/" + clean + "/", headOnly);
             return;
         }
 
+        log("200 /" + clean);
         streamDoc(out, currentEntry, headOnly);
     }
 
@@ -218,7 +251,8 @@ public class LocalHttpServer {
                     return new DocEntry(c.getString(0), name, c.getString(2), c.getLong(3));
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log("SAF query error: " + e.getMessage());
         }
         return null;
     }
@@ -238,7 +272,8 @@ public class LocalHttpServer {
                     list.add(new DocEntry(c.getString(0), c.getString(1), c.getString(2), c.getLong(3)));
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            log("SAF list error: " + e.getMessage());
         }
         Collections.sort(list, (a, b) -> {
             if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
@@ -262,6 +297,7 @@ public class LocalHttpServer {
             if (entry.size > 0) {
                 headers.append("Content-Length: ").append(entry.size).append("\r\n");
             }
+            headers.append("Accept-Ranges: none\r\n");
             headers.append("Access-Control-Allow-Origin: *\r\n");
             headers.append("Cache-Control: no-cache\r\n");
             headers.append("Connection: close\r\n\r\n");
@@ -285,10 +321,10 @@ public class LocalHttpServer {
         html.append("<!doctype html><html><head><meta charset='utf-8'>")
                 .append("<meta name='viewport' content='width=device-width,initial-scale=1'>")
                 .append("<title>Index of ").append(escapeHtml(displayPath)).append("</title>")
-                .append("<style>body{background:#000;color:#f5f5f5;font-family:ui-monospace,monospace;max-width:640px;margin:0 auto;padding:24px}")
-                .append("h1{font-size:15px;border-bottom:1px solid #222;padding-bottom:12px;margin-bottom:16px}")
-                .append("a{display:flex;justify-content:space-between;color:#f5f5f5;text-decoration:none;padding:10px 12px;border-bottom:1px solid #141414;font-size:13px}")
-                .append("a:hover{background:#0f0f0f}span.m{color:#737373}</style></head><body>")
+                .append("<style>body{background:#0f1115;color:#e3e6ec;font-family:ui-monospace,monospace;max-width:640px;margin:0 auto;padding:24px}")
+                .append("h1{font-size:15px;border-bottom:1px solid #2e3442;padding-bottom:12px;margin-bottom:16px}")
+                .append("a{display:flex;justify-content:space-between;color:#e3e6ec;text-decoration:none;padding:10px 12px;border-bottom:1px solid #181b22;font-size:13px}")
+                .append("a:hover{background:#181b22}span.m{color:#9aa0ae}</style></head><body>")
                 .append("<h1>Index of ").append(escapeHtml(displayPath)).append("</h1>");
 
         if (!"/".equals(displayPath)) {
