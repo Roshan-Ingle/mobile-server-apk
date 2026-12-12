@@ -159,7 +159,7 @@ public class ServerService extends Service {
             });
         } else {
             try {
-                rt.httpServer = new LocalHttpServer(this, treeUri, cfg.port);
+                rt.httpServer = new LocalHttpServer(this, treeUri, cfg.port, rt::addLog);
                 rt.httpServer.start();
                 rt.addLog("[http] Serving " + cfg.folderName + " on port " + cfg.port);
             } catch (Exception e) {
