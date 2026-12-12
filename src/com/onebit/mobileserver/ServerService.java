@@ -5,147 +5,289 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
 public class ServerService extends Service {
-    public static final String ACTION_START = "com.onebit.mobileserver.START";
-    public static final String ACTION_STOP = "com.onebit.mobileserver.STOP";
-    public static final String EXTRA_TREE_URI = "tree_uri";
-    public static final String EXTRA_PORT = "port";
+    public static final String ACTION_START_SITE = "com.onebit.mobileserver.START_SITE";
+    public static final String ACTION_STOP_SITE = "com.onebit.mobileserver.STOP_SITE";
+    public static final String ACTION_STOP_ALL = "com.onebit.mobileserver.STOP_ALL";
+    public static final String ACTION_START_ALL_AUTO = "com.onebit.mobileserver.START_ALL_AUTO";
+    public static final String EXTRA_SITE_ID = "site_id";
 
-    public static final String BROADCAST_STATE = "com.onebit.mobileserver.STATE";
-    public static final String EXTRA_RUNNING = "running";
-    public static final String EXTRA_STATUS = "status";
-    public static final String EXTRA_PUBLIC_URL = "public_url";
-    public static final String EXTRA_LOCAL_URL = "local_url";
-    public static final String EXTRA_ERROR = "error";
+    public static final String BROADCAST_UPDATE = "com.onebit.mobileserver.UPDATE";
 
-    private static final String CHANNEL_ID = "mobile_server_channel";
-    private static final int NOTIF_ID = 101;
+    private static final String CHANNEL_ID = "mobile_server_v2_channel";
+    private static final int NOTIF_ID = 202;
 
-    public static volatile boolean isRunning = false;
-    public static volatile String currentStatus = "Idle";
-    public static volatile String currentLocalUrl = "";
-    public static volatile String currentPublicUrl = "";
+    public static class SiteRuntime {
+        public final String siteId;
+        public volatile boolean running = false;
+        public volatile String status = "Idle";
+        public volatile String localUrl = "";
+        public volatile String publicUrl = "";
+        public volatile String error = "";
+        public LocalHttpServer httpServer;
+        public NodeRunner nodeRunner;
+        public TunnelManager tunnelManager;
+        private final Deque<String> logs = new ArrayDeque<>();
 
-    private LocalHttpServer httpServer;
-    private TunnelManager tunnelManager;
+        SiteRuntime(String siteId) {
+            this.siteId = siteId;
+        }
+
+        public synchronized void addLog(String line) {
+            if (logs.size() >= 120) logs.removeFirst();
+            logs.addLast(line);
+        }
+
+        public synchronized String getLogs() {
+            StringBuilder sb = new StringBuilder();
+            for (String s : logs) sb.append(s).append('\n');
+            return sb.toString();
+        }
+    }
+
+    public static final Map<String, SiteRuntime> RUNTIMES = new ConcurrentHashMap<>();
+
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private volatile boolean networkCallbackRegistered = false;
+    private volatile Network lastActiveNetwork = null;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        registerNetworkMonitor();
+    }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent == null || ACTION_STOP.equals(intent.getAction())) {
-            stopAll();
+        if (intent == null) {
+            // Restarted by START_STICKY — resume any autoStart sites
+            startAllAutoSites();
+            return START_STICKY;
+        }
+        String action = intent.getAction();
+        if (ACTION_STOP_ALL.equals(action)) {
+            stopAllSites();
+            stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
-
-        if (ACTION_START.equals(intent.getAction())) {
-            String uriStr = intent.getStringExtra(EXTRA_TREE_URI);
-            int port = intent.getIntExtra(EXTRA_PORT, 8080);
-            if (uriStr == null) {
+        if (ACTION_START_ALL_AUTO.equals(action)) {
+            startAllAutoSites();
+            return START_STICKY;
+        }
+        if (ACTION_START_SITE.equals(action)) {
+            String siteId = intent.getStringExtra(EXTRA_SITE_ID);
+            SiteConfig cfg = SiteConfig.findById(this, siteId);
+            if (cfg != null) {
+                startSite(cfg);
+            }
+            return START_STICKY;
+        }
+        if (ACTION_STOP_SITE.equals(action)) {
+            String siteId = intent.getStringExtra(EXTRA_SITE_ID);
+            stopSite(siteId);
+            if (countRunning() == 0) {
+                stopForeground(true);
                 stopSelf();
                 return START_NOT_STICKY;
             }
-            startServerAndTunnel(Uri.parse(uriStr), port);
+            updateNotification();
+            return START_STICKY;
         }
         return START_STICKY;
     }
 
-    private void startServerAndTunnel(Uri treeUri, int port) {
-        stopAll();
-        ensureChannel();
-        currentLocalUrl = "http://127.0.0.1:" + port;
-        currentPublicUrl = "";
-        currentStatus = "Starting local server...";
-        isRunning = true;
-
-        startForeground(NOTIF_ID, buildNotification("Starting on port " + port + "..."));
-        emitState(null);
-
-        try {
-            httpServer = new LocalHttpServer(this, treeUri, port);
-            httpServer.start();
-        } catch (Exception e) {
-            isRunning = false;
-            currentStatus = "Idle";
-            emitState("Port " + port + " failed: " + e.getMessage());
-            stopForeground(true);
+    private void startAllAutoSites() {
+        List<SiteConfig> all = SiteConfig.loadAll(this);
+        for (SiteConfig s : all) {
+            if (s.autoStart) startSite(s);
+        }
+        if (countRunning() == 0) {
             stopSelf();
-            return;
+        }
+    }
+
+    private void startSite(SiteConfig cfg) {
+        stopSite(cfg.id);
+        ensureChannel();
+
+        SiteRuntime rt = new SiteRuntime(cfg.id);
+        rt.running = true;
+        rt.localUrl = "http://127.0.0.1:" + cfg.port;
+        rt.publicUrl = "";
+        rt.status = "Starting...";
+        rt.error = "";
+        RUNTIMES.put(cfg.id, rt);
+
+        startForeground(NOTIF_ID, buildNotification());
+        emitUpdate();
+
+        Uri treeUri = Uri.parse(cfg.treeUri);
+        if (SiteConfig.MODE_NODE.equals(cfg.mode)) {
+            rt.status = "Starting Node.js...";
+            rt.nodeRunner = new NodeRunner(this, cfg.id, treeUri, cfg.port, cfg.entryFile);
+            rt.nodeRunner.start(new NodeRunner.LogListener() {
+                @Override
+                public void onLog(String line) {
+                    rt.addLog(line);
+                }
+
+                @Override
+                public void onExit(int code) {
+                    if (rt.running) {
+                        rt.error = "Node exited (" + code + ")";
+                        rt.status = "Node stopped";
+                        emitUpdate();
+                    }
+                }
+            });
+        } else {
+            try {
+                rt.httpServer = new LocalHttpServer(this, treeUri, cfg.port);
+                rt.httpServer.start();
+                rt.addLog("[http] Serving " + cfg.folderName + " on port " + cfg.port);
+            } catch (Exception e) {
+                rt.running = false;
+                rt.error = "Port " + cfg.port + " busy: " + e.getMessage();
+                rt.status = "Error";
+                emitUpdate();
+                return;
+            }
         }
 
-        tunnelManager = new TunnelManager(this);
-        tunnelManager.startQuickTunnel(port, new TunnelManager.Listener() {
+        rt.tunnelManager = new TunnelManager(this, cfg.id);
+        rt.tunnelManager.start(cfg.port, cfg.customDomain, new TunnelManager.Listener() {
             @Override
             public void onStatus(String status) {
-                currentStatus = status;
-                updateNotification(currentPublicUrl.isEmpty() ? status : currentPublicUrl);
-                emitState(null);
+                rt.status = status;
+                updateNotification();
+                emitUpdate();
             }
 
             @Override
             public void onLiveUrl(String url) {
-                currentPublicUrl = url;
-                currentStatus = "Live";
-                updateNotification("Live: " + url);
-                emitState(null);
+                rt.publicUrl = url;
+                rt.error = "";
+                updateNotification();
+                emitUpdate();
             }
 
             @Override
             public void onError(String error) {
-                currentStatus = "Local only (" + error + ")";
-                updateNotification("Local only: " + currentLocalUrl);
-                emitState(error);
+                rt.error = error;
+                rt.status = "Local only";
+                updateNotification();
+                emitUpdate();
+            }
+
+            @Override
+            public void onLog(String line) {
+                rt.addLog(line);
             }
         });
     }
 
-    private void stopAll() {
-        isRunning = false;
-        currentStatus = "Idle";
-        currentPublicUrl = "";
-        currentLocalUrl = "";
-        if (tunnelManager != null) {
-            tunnelManager.stop();
-            tunnelManager = null;
+    private void stopSite(String siteId) {
+        if (siteId == null) return;
+        SiteRuntime rt = RUNTIMES.get(siteId);
+        if (rt == null) return;
+        rt.running = false;
+        rt.status = "Idle";
+        rt.publicUrl = "";
+        if (rt.tunnelManager != null) {
+            rt.tunnelManager.stop();
+            rt.tunnelManager = null;
         }
-        if (httpServer != null) {
-            httpServer.stop();
-            httpServer = null;
+        if (rt.httpServer != null) {
+            rt.httpServer.stop();
+            rt.httpServer = null;
         }
-        emitState(null);
+        if (rt.nodeRunner != null) {
+            rt.nodeRunner.stop();
+            rt.nodeRunner = null;
+        }
+        emitUpdate();
     }
 
-    private void emitState(String error) {
-        Intent i = new Intent(BROADCAST_STATE);
+    private void stopAllSites() {
+        for (String id : RUNTIMES.keySet()) {
+            stopSite(id);
+        }
+    }
+
+    private int countRunning() {
+        int n = 0;
+        for (SiteRuntime rt : RUNTIMES.values()) {
+            if (rt.running) n++;
+        }
+        return n;
+    }
+
+    private void registerNetworkMonitor() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    if (lastActiveNetwork != null && !lastActiveNetwork.equals(network)) {
+                        // Dynamic mobile IP / Wi-Fi <-> 5G switch: reconnect all active tunnels cleanly
+                        for (SiteRuntime rt : RUNTIMES.values()) {
+                            if (rt.running && rt.tunnelManager != null) {
+                                rt.addLog("[net] Network switched — reconnecting tunnel");
+                                rt.tunnelManager.triggerReconnect();
+                            }
+                        }
+                    }
+                    lastActiveNetwork = network;
+                }
+            };
+            connectivityManager.registerNetworkCallback(new NetworkRequest.Builder().build(), networkCallback);
+            networkCallbackRegistered = true;
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void emitUpdate() {
+        Intent i = new Intent(BROADCAST_UPDATE);
         i.setPackage(getPackageName());
-        i.putExtra(EXTRA_RUNNING, isRunning);
-        i.putExtra(EXTRA_STATUS, currentStatus);
-        i.putExtra(EXTRA_LOCAL_URL, currentLocalUrl);
-        i.putExtra(EXTRA_PUBLIC_URL, currentPublicUrl);
-        if (error != null) i.putExtra(EXTRA_ERROR, error);
         sendBroadcast(i);
     }
 
     private void ensureChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Mobile Server", NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("Keeps local HTTP server and Cloudflare Tunnel active");
+            NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Mobile Server 24/7", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("Keeps active sites and Cloudflare Tunnels online");
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) nm.createNotificationChannel(ch);
         }
     }
 
-    private Notification buildNotification(String text) {
+    private Notification buildNotification() {
+        int count = countRunning();
+        String text = count == 1 ? "1 site live (Low-Power HTTP/2)" : (count + " sites live (Low-Power HTTP/2)");
         Intent openIntent = new Intent(this, MainActivity.class);
         int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0;
         PendingIntent contentPi = PendingIntent.getActivity(this, 0, openIntent, piFlags);
 
         Intent stopIntent = new Intent(this, ServerService.class);
-        stopIntent.setAction(ACTION_STOP);
+        stopIntent.setAction(ACTION_STOP_ALL);
         PendingIntent stopPi = PendingIntent.getService(this, 1, stopIntent, piFlags);
 
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
@@ -156,18 +298,24 @@ public class ServerService extends Service {
                 .setSmallIcon(android.R.drawable.stat_sys_upload_done)
                 .setContentIntent(contentPi)
                 .setOngoing(true)
-                .addAction(android.R.drawable.ic_media_pause, "Stop", stopPi);
+                .addAction(android.R.drawable.ic_media_pause, "Stop All", stopPi);
         return b.build();
     }
 
-    private void updateNotification(String text) {
+    private void updateNotification() {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm != null) nm.notify(NOTIF_ID, buildNotification(text));
+        if (nm != null && countRunning() > 0) nm.notify(NOTIF_ID, buildNotification());
     }
 
     @Override
     public void onDestroy() {
-        stopAll();
+        if (networkCallbackRegistered && connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+        }
+        stopAllSites();
         super.onDestroy();
     }
 
