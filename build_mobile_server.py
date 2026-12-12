@@ -35,18 +35,15 @@ def find_sdk():
     return android_jar, build_tools, target_sdk
 
 
-def generate_minimalist_icon(res_dir: Path):
-    # Minimalist pitch-black server stack icon with green live indicator dot
-    img = Image.new("RGBA", (512, 512), (0, 0, 0, 255))
+def generate_m3_icon(res_dir: Path):
+    img = Image.new("RGBA", (512, 512), (15, 17, 21, 255))
     d = ImageDraw.Draw(img)
-    # Two clean server rack bars
-    d.rounded_rectangle((108, 148, 404, 232), radius=24, fill=(18, 18, 18, 255), outline=(245, 245, 245, 255), width=10)
-    d.rounded_rectangle((108, 280, 404, 364), radius=24, fill=(18, 18, 18, 255), outline=(245, 245, 245, 255), width=10)
-    # Green live LEDs + crisp white status lines
-    d.ellipse((146, 176, 174, 204), fill=(34, 197, 94, 255))
-    d.rounded_rectangle((204, 184, 362, 196), radius=6, fill=(160, 160, 160, 255))
-    d.ellipse((146, 308, 174, 336), fill=(34, 197, 94, 255))
-    d.rounded_rectangle((204, 316, 332, 328), radius=6, fill=(160, 160, 160, 255))
+    d.rounded_rectangle((104, 142, 408, 232), radius=28, fill=(24, 27, 34, 255), outline=(168, 199, 250, 255), width=10)
+    d.rounded_rectangle((104, 280, 408, 370), radius=28, fill=(24, 27, 34, 255), outline=(168, 199, 250, 255), width=10)
+    d.ellipse((142, 172, 172, 202), fill=(124, 224, 160, 255))
+    d.rounded_rectangle((200, 181, 366, 193), radius=6, fill=(227, 230, 236, 255))
+    d.ellipse((142, 310, 172, 340), fill=(124, 224, 160, 255))
+    d.rounded_rectangle((200, 319, 336, 331), radius=6, fill=(227, 230, 236, 255))
 
     densities = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
     for density, size in densities.items():
@@ -75,7 +72,7 @@ def generate_minimalist_icon(res_dir: Path):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cloudflared", required=True)
+    parser.add_argument("--libs-dir", required=True, help="Directory containing arm64-v8a .so files")
     parser.add_argument("--output-apk", required=True)
     args = parser.parse_args()
 
@@ -87,32 +84,32 @@ def main():
 
     repo_root = Path(__file__).resolve().parent
     src_root = repo_root / "src"
-    cloudflared_bin = Path(args.cloudflared).resolve()
+    libs_dir = Path(args.libs_dir).resolve()
     output_apk = Path(args.output_apk).resolve()
 
-    with tempfile.TemporaryDirectory(prefix="mobile_server_build_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mobile_server_v2_") as tmp:
         work = Path(tmp)
         res_dir = work / "res"
         values_dir = res_dir / "values"
         values_dir.mkdir(parents=True, exist_ok=True)
 
-        generate_minimalist_icon(res_dir)
+        generate_m3_icon(res_dir)
 
         (values_dir / "strings.xml").write_text(
             '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="app_name">Mobile Server</string>\n</resources>\n',
             encoding="utf-8",
         )
         (values_dir / "colors.xml").write_text(
-            '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#000000</color>\n</resources>\n',
+            '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#0F1115</color>\n</resources>\n',
             encoding="utf-8",
         )
         (values_dir / "styles.xml").write_text(
             """<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="AppTheme" parent="android:Theme.DeviceDefault.NoActionBar">
-        <item name="android:windowBackground">@android:color/black</item>
-        <item name="android:statusBarColor">@android:color/black</item>
-        <item name="android:navigationBarColor">@android:color/black</item>
+        <item name="android:windowBackground">#0F1115</item>
+        <item name="android:statusBarColor">#0F1115</item>
+        <item name="android:navigationBarColor">#0F1115</item>
     </style>
 </resources>
 """,
@@ -122,14 +119,16 @@ def main():
         manifest_xml = """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.onebit.mobileserver"
-    android:versionCode="1"
-    android:versionName="1.0.0">
+    android:versionCode="2"
+    android:versionName="2.0.0">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:label="@string/app_name"
@@ -143,7 +142,6 @@ def main():
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:screenOrientation="portrait"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -157,8 +155,17 @@ def main():
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Local HTTP folder server and Cloudflare Tunnel client" />
+                android:value="Local HTTP/Node.js multi-site server and Cloudflare Tunnel client" />
         </service>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
 """
@@ -179,8 +186,8 @@ def main():
             "--java", str(gen_java),
             "--min-sdk-version", "24",
             "--target-sdk-version", str(target_sdk),
-            "--version-code", "1",
-            "--version-name", "1.0.0",
+            "--version-code", "2",
+            "--version-name", "2.0.0",
             "--auto-add-overlay",
             str(compiled_res),
         ])
@@ -208,11 +215,12 @@ def main():
             *class_files,
         ])
 
-        # Add classes.dex and lib/arm64-v8a/libcloudflared.so (deflated for smaller APK; extractNativeLibs=true extracts it)
         with zipfile.ZipFile(unsigned_apk, "a", compression=zipfile.ZIP_DEFLATED) as apk_zip:
             for dex_file in sorted(dex_dir.glob("*.dex")):
                 apk_zip.write(dex_file, arcname=dex_file.name)
-            apk_zip.write(cloudflared_bin, arcname="lib/arm64-v8a/libcloudflared.so", compress_type=zipfile.ZIP_DEFLATED)
+            for so_file in sorted(libs_dir.glob("*.so")):
+                print(f"Bundling native lib: lib/arm64-v8a/{so_file.name} ({so_file.stat().st_size} bytes)", flush=True)
+                apk_zip.write(so_file, arcname=f"lib/arm64-v8a/{so_file.name}", compress_type=zipfile.ZIP_DEFLATED)
 
         aligned_apk = work / "aligned.apk"
         run([zipalign, "-p", "-f", "4", str(unsigned_apk), str(aligned_apk)])
