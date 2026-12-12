@@ -54,8 +54,7 @@ public class NodeRunner {
                 }
 
                 File workDir = new File(new File(context.getFilesDir(), "node_sites"), siteId);
-                if (workDir.exists()) deleteRecursive(workDir);
-                workDir.mkdirs();
+                if (!workDir.exists()) workDir.mkdirs();
 
                 appendLog(listener, "[INFO] Syncing folder to local Node runtime...");
                 String rootId = DocumentsContract.getTreeDocumentId(treeUri);
@@ -156,7 +155,8 @@ public class NodeRunner {
         String[] proj = new String[]{
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
                 DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE
         };
         try (Cursor c = context.getContentResolver().query(childrenUri, proj, null, null, null)) {
             if (c == null) return;
@@ -164,12 +164,16 @@ public class NodeRunner {
                 String docId = c.getString(0);
                 String name = c.getString(1);
                 String mime = c.getString(2);
+                long size = c.getLong(3);
                 if (name == null || name.equals(".git")) continue;
                 File target = new File(destDir, name);
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                     target.mkdirs();
                     syncTree(docId, target);
                 } else {
+                    if (target.exists() && size > 0 && target.length() == size && destDir.getAbsolutePath().contains("node_modules")) {
+                        continue;
+                    }
                     Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
                     try (InputStream in = context.getContentResolver().openInputStream(docUri);
                          FileOutputStream out = new FileOutputStream(target)) {
