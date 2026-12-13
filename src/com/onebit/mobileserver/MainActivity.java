@@ -1,5 +1,6 @@
 package com.onebit.mobileserver;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
@@ -8,6 +9,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -23,6 +25,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -36,9 +39,11 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends Activity {
     private static final int REQ_FOLDER = 3001;
+    private static final int REQ_NOTIF = 3002;
 
     // Material 3 Dark Tonal Palette
     private static final int M3_BG = Color.parseColor("#0F1115");
@@ -59,10 +64,10 @@ public class MainActivity extends Activity {
     private TextView cfChip;
     private TextView batteryChip;
 
-    // Temp state for folder picker inside Add Site dialog
     private Uri pendingTreeUri;
     private String pendingFolderName = "";
     private TextView pendingFolderLabel;
+    private final AtomicBoolean cfLoginInProgress = new AtomicBoolean(false);
 
     private final BroadcastReceiver updateReceiver = new BroadcastReceiver() {
         @Override
@@ -84,8 +89,17 @@ public class MainActivity extends Activity {
 
         sites = SiteConfig.loadAll(this);
         setContentView(buildRootView());
+        requestNotificationPermissionIfNeeded();
         refreshTopChips();
         renderSites();
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+            }
+        }
     }
 
     @Override
@@ -117,7 +131,6 @@ public class MainActivity extends Activity {
         LinearLayout main = new LinearLayout(this);
         main.setOrientation(LinearLayout.VERTICAL);
 
-        // Material 3 Top App Bar
         LinearLayout appBar = new LinearLayout(this);
         appBar.setOrientation(LinearLayout.VERTICAL);
         appBar.setPadding(dp(20), dp(22), dp(20), dp(14));
@@ -136,11 +149,10 @@ public class MainActivity extends Activity {
         sub.setPadding(0, dp(3), 0, dp(14));
         appBar.addView(sub);
 
-        // Action Chips Row (CF Login + 24/7 Battery Exemption)
         LinearLayout chips = new LinearLayout(this);
         chips.setOrientation(LinearLayout.HORIZONTAL);
 
-        cfChip = makePillChip("CF Login (Redirect)", M3_SURFACE_HIGH, M3_ON_SURFACE);
+        cfChip = makePillChip("CF Login", M3_SURFACE_HIGH, M3_ON_SURFACE);
         cfChip.setOnClickListener(v -> startCloudflareRedirectLogin());
         LinearLayout.LayoutParams c1 = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         c1.rightMargin = dp(10);
@@ -153,7 +165,6 @@ public class MainActivity extends Activity {
         appBar.addView(chips);
         main.addView(appBar);
 
-        // Scrollable Multi-Site List
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         listContainer = new LinearLayout(this);
@@ -164,7 +175,6 @@ public class MainActivity extends Activity {
 
         frame.addView(main, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // Material 3 Extended FAB (+ Add Site)
         TextView fab = new TextView(this);
         fab.setText("+  Add Site");
         fab.setTextColor(M3_ON_PRIMARY);
@@ -180,6 +190,26 @@ public class MainActivity extends Activity {
         fabLp.rightMargin = dp(20);
         fabLp.bottomMargin = dp(24);
         frame.addView(fab, fabLp);
+
+        // Android 15+ Edge-to-Edge WindowInsets handling
+        frame.setOnApplyWindowInsetsListener((v, insets) -> {
+            int topInset;
+            int bottomInset;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                topInset = bars.top;
+                bottomInset = bars.bottom;
+            } else {
+                topInset = insets.getSystemWindowInsetTop();
+                bottomInset = insets.getSystemWindowInsetBottom();
+            }
+            appBar.setPadding(dp(20), dp(22) + topInset, dp(20), dp(14));
+            listContainer.setPadding(dp(16), dp(4), dp(16), dp(96) + bottomInset);
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) fab.getLayoutParams();
+            lp.bottomMargin = dp(24) + bottomInset;
+            fab.setLayoutParams(lp);
+            return insets;
+        });
 
         return frame;
     }
@@ -276,7 +306,6 @@ public class MainActivity extends Activity {
         cardLp.bottomMargin = dp(12);
         card.setLayoutParams(cardLp);
 
-        // Top row: Site Name + Mode Badge + ON/OFF Switch
         LinearLayout top = new LinearLayout(this);
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
@@ -322,16 +351,19 @@ public class MainActivity extends Activity {
             Intent i = new Intent(this, ServerService.class);
             i.setAction(checked ? ServerService.ACTION_START_SITE : ServerService.ACTION_STOP_SITE);
             i.putExtra(ServerService.EXTRA_SITE_ID, site.id);
-            if (checked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(i);
-            } else {
-                startService(i);
+            try {
+                if (checked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(i);
+                } else {
+                    startService(i);
+                }
+            } catch (Exception e) {
+                Toast.makeText(this, "Could not update service: " + e.getMessage(), Toast.LENGTH_SHORT).show();
             }
         });
         top.addView(toggle);
         card.addView(top);
 
-        // Live URL or Status pill
         if (isRunning || !err.isEmpty()) {
             TextView urlTv = new TextView(this);
             urlTv.setPadding(dp(12), dp(9), dp(12), dp(9));
@@ -359,7 +391,6 @@ public class MainActivity extends Activity {
             card.addView(urlTv, uLp);
         }
 
-        // Bottom Actions Row
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.setPadding(0, dp(12), 0, 0);
@@ -380,21 +411,36 @@ public class MainActivity extends Activity {
 
         TextView delBtn = makeCardBtn("Delete");
         delBtn.setTextColor(M3_ERR_FG);
-        delBtn.setOnClickListener(v -> {
-            if (isRunning) {
-                Intent stop = new Intent(this, ServerService.class);
-                stop.setAction(ServerService.ACTION_STOP_SITE);
-                stop.putExtra(ServerService.EXTRA_SITE_ID, site.id);
-                startService(stop);
-            }
-            sites.remove(site);
-            SiteConfig.saveAll(this, sites);
-            renderSites();
-        });
+        delBtn.setOnClickListener(v -> confirmDeleteSite(site, isRunning));
         actions.addView(delBtn);
         card.addView(actions);
 
         return card;
+    }
+
+    private void confirmDeleteSite(SiteConfig site, boolean isRunning) {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Delete " + site.name + "?")
+                .setMessage("This stops the site and removes its local config and cached files.")
+                .setPositiveButton("Delete", (d, w) -> {
+                    if (isRunning) {
+                        Intent stop = new Intent(this, ServerService.class);
+                        stop.setAction(ServerService.ACTION_STOP_SITE);
+                        stop.putExtra(ServerService.EXTRA_SITE_ID, site.id);
+                        try {
+                            startService(stop);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    sites.remove(site);
+                    SiteConfig.saveAll(this, sites);
+                    ServerService.RUNTIMES.remove(site.id);
+                    NodeRunner.cleanupSiteDir(this, site.id);
+                    TunnelManager.cleanupSiteMeta(this, site.id);
+                    renderSites();
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
     }
 
     private void openAddSiteDialog() {
@@ -409,7 +455,6 @@ public class MainActivity extends Activity {
         EditText nameIn = makeDialogInput("Site Name (e.g. Portfolio)", "");
         box.addView(nameIn, dialogMargin());
 
-        // Mode selector (Static vs Node.js)
         final String[] selectedMode = new String[]{SiteConfig.MODE_STATIC};
         LinearLayout modeRow = new LinearLayout(this);
         modeRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -451,9 +496,13 @@ public class MainActivity extends Activity {
         pendingFolderLabel.setPadding(dp(14), dp(14), dp(14), dp(14));
         pendingFolderLabel.setBackground(makeRounded(M3_SURFACE_HIGH, M3_OUTLINE, dp(14)));
         pendingFolderLabel.setOnClickListener(v -> {
-            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-            startActivityForResult(i, REQ_FOLDER);
+            try {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                startActivityForResult(i, REQ_FOLDER);
+            } catch (Exception e) {
+                Toast.makeText(this, "No folder picker available on this device", Toast.LENGTH_LONG).show();
+            }
         });
         box.addView(pendingFolderLabel, dialogMargin());
 
@@ -482,8 +531,14 @@ public class MainActivity extends Activity {
                 port = Integer.parseInt(portIn.getText().toString().trim());
                 if (port < 1024 || port > 65535) throw new NumberFormatException();
             } catch (Exception e) {
-                Toast.makeText(this, "Invalid port", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Invalid port (use 1024-65535)", Toast.LENGTH_SHORT).show();
                 return;
+            }
+            for (SiteConfig existing : sites) {
+                if (existing.port == port) {
+                    Toast.makeText(this, "Port " + port + " is already used by " + existing.name, Toast.LENGTH_SHORT).show();
+                    return;
+                }
             }
 
             SiteConfig cfg = new SiteConfig();
@@ -545,6 +600,10 @@ public class MainActivity extends Activity {
     }
 
     private void startCloudflareRedirectLogin() {
+        if (!cfLoginInProgress.compareAndSet(false, true)) {
+            Toast.makeText(this, "Cloudflare login already in progress...", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Toast.makeText(this, "Opening Cloudflare browser login...", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             try {
@@ -561,9 +620,13 @@ public class MainActivity extends Activity {
                         refreshTopChips();
                         Toast.makeText(this, "Cloudflare authorized! Custom domains ready.", Toast.LENGTH_LONG).show();
                     });
+                } else {
+                    runOnUiThread(() -> Toast.makeText(this, "Cloudflare login timed out. Try again.", Toast.LENGTH_SHORT).show());
                 }
             } catch (Exception e) {
                 runOnUiThread(() -> Toast.makeText(this, "Login error: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+            } finally {
+                cfLoginInProgress.set(false);
             }
         }).start();
     }

@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkRequest;
@@ -70,15 +71,25 @@ public class ServerService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        ensureChannel();
         registerNetworkMonitor();
+    }
+
+    private void startForegroundCompat(Notification notif) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIF_ID, notif);
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        ensureChannel();
         if (intent == null) {
-            // Restarted by START_STICKY — resume any autoStart sites
+            startForegroundCompat(buildNotification());
             startAllAutoSites();
-            return START_STICKY;
+            return countRunning() > 0 ? START_STICKY : START_NOT_STICKY;
         }
         String action = intent.getAction();
         if (ACTION_STOP_ALL.equals(action)) {
@@ -88,14 +99,20 @@ public class ServerService extends Service {
             return START_NOT_STICKY;
         }
         if (ACTION_START_ALL_AUTO.equals(action)) {
+            startForegroundCompat(buildNotification());
             startAllAutoSites();
-            return START_STICKY;
+            return countRunning() > 0 ? START_STICKY : START_NOT_STICKY;
         }
         if (ACTION_START_SITE.equals(action)) {
+            startForegroundCompat(buildNotification());
             String siteId = intent.getStringExtra(EXTRA_SITE_ID);
             SiteConfig cfg = SiteConfig.findById(this, siteId);
             if (cfg != null) {
                 startSite(cfg);
+            } else if (countRunning() == 0) {
+                stopForeground(true);
+                stopSelf();
+                return START_NOT_STICKY;
             }
             return START_STICKY;
         }
@@ -119,6 +136,7 @@ public class ServerService extends Service {
             if (s.autoStart) startSite(s);
         }
         if (countRunning() == 0) {
+            stopForeground(true);
             stopSelf();
         }
     }
@@ -135,7 +153,7 @@ public class ServerService extends Service {
         rt.error = "";
         RUNTIMES.put(cfg.id, rt);
 
-        startForeground(NOTIF_ID, buildNotification());
+        startForegroundCompat(buildNotification());
         emitUpdate();
 
         Uri treeUri = Uri.parse(cfg.treeUri);
@@ -151,8 +169,15 @@ public class ServerService extends Service {
                 @Override
                 public void onExit(int code) {
                     if (rt.running) {
+                        rt.running = false;
+                        rt.publicUrl = "";
                         rt.error = "Node exited (" + code + ")";
                         rt.status = "Node stopped";
+                        if (rt.tunnelManager != null) {
+                            rt.tunnelManager.stop();
+                            rt.tunnelManager = null;
+                        }
+                        updateNotification();
                         emitUpdate();
                     }
                 }
@@ -175,6 +200,7 @@ public class ServerService extends Service {
         rt.tunnelManager.start(cfg.port, cfg.customDomain, new TunnelManager.Listener() {
             @Override
             public void onStatus(String status) {
+                if (!rt.running) return;
                 rt.status = status;
                 updateNotification();
                 emitUpdate();
@@ -182,6 +208,7 @@ public class ServerService extends Service {
 
             @Override
             public void onLiveUrl(String url) {
+                if (!rt.running) return;
                 rt.publicUrl = url;
                 rt.error = "";
                 updateNotification();
@@ -190,6 +217,7 @@ public class ServerService extends Service {
 
             @Override
             public void onError(String error) {
+                if (!rt.running) return;
                 rt.error = error;
                 rt.status = "Local only";
                 updateNotification();
@@ -247,10 +275,9 @@ public class ServerService extends Service {
                 @Override
                 public void onAvailable(Network network) {
                     if (lastActiveNetwork != null && !lastActiveNetwork.equals(network)) {
-                        // Dynamic mobile IP / Wi-Fi <-> 5G switch: reconnect all active tunnels cleanly
                         for (SiteRuntime rt : RUNTIMES.values()) {
                             if (rt.running && rt.tunnelManager != null) {
-                                rt.addLog("[net] Network switched — reconnecting tunnel");
+                                rt.addLog("[net] Network switched - reconnecting tunnel");
                                 rt.tunnelManager.triggerReconnect();
                             }
                         }
@@ -281,7 +308,9 @@ public class ServerService extends Service {
 
     private Notification buildNotification() {
         int count = countRunning();
-        String text = count == 1 ? "1 site live (Low-Power HTTP/2)" : (count + " sites live (Low-Power HTTP/2)");
+        String text = count == 0
+                ? "Starting Mobile Server..."
+                : (count == 1 ? "1 site live (Low-Power HTTP/2)" : (count + " sites live (Low-Power HTTP/2)"));
         Intent openIntent = new Intent(this, MainActivity.class);
         int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0;
         PendingIntent contentPi = PendingIntent.getActivity(this, 0, openIntent, piFlags);

@@ -6,6 +6,7 @@ import android.net.Uri;
 import android.provider.DocumentsContract;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -13,7 +14,6 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -93,7 +93,12 @@ public class LocalHttpServer {
             while (running) {
                 try {
                     Socket client = serverSocket.accept();
-                    pool.execute(() -> handleClient(client));
+                    ExecutorService currentPool = pool;
+                    if (currentPool != null && !currentPool.isShutdown()) {
+                        currentPool.execute(() -> handleClient(client));
+                    } else {
+                        client.close();
+                    }
                 } catch (IOException e) {
                     if (running) {
                         log("Accept error: " + e.getMessage());
@@ -117,6 +122,7 @@ public class LocalHttpServer {
 
     private void handleClient(Socket socket) {
         OutputStream out = null;
+        boolean[] headersSent = new boolean[]{false};
         try {
             socket.setSoTimeout(20000);
             BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
@@ -126,38 +132,51 @@ public class LocalHttpServer {
             if (requestLine == null || requestLine.isEmpty()) return;
 
             String line;
+            int headerCount = 0;
             while ((line = reader.readLine()) != null && !line.isEmpty()) {
-                // drain headers
+                headerCount++;
+                if (headerCount > 100) {
+                    sendText(out, 431, "Request Header Fields Too Large", "431 Too Many Headers", headersSent);
+                    return;
+                }
             }
 
             String[] parts = requestLine.split(" ");
             if (parts.length < 2) {
-                sendText(out, 400, "Bad Request", "400 Bad Request");
+                sendText(out, 400, "Bad Request", "400 Bad Request", headersSent);
                 return;
             }
 
             String method = parts[0].toUpperCase(Locale.US);
             if (!"GET".equals(method) && !"HEAD".equals(method)) {
-                sendText(out, 405, "Method Not Allowed", "405 Method Not Allowed");
+                sendText(out, 405, "Method Not Allowed", "405 Method Not Allowed", headersSent);
                 return;
             }
 
             String rawTarget = parts[1];
             int qIdx = rawTarget.indexOf('?');
             if (qIdx >= 0) rawTarget = rawTarget.substring(0, qIdx);
-            String decodedPath = URLDecoder.decode(rawTarget, "UTF-8");
-            if (decodedPath.contains("..")) {
-                sendText(out, 403, "Forbidden", "403 Forbidden");
+
+            String decodedPath;
+            try {
+                decodedPath = decodeUriPath(rawTarget);
+            } catch (IllegalArgumentException badPct) {
+                sendText(out, 400, "Bad Request", "400 Malformed URL encoding", headersSent);
+                return;
+            }
+
+            if (decodedPath.contains("..") || decodedPath.indexOf('\0') >= 0) {
+                sendText(out, 403, "Forbidden", "403 Forbidden", headersSent);
                 return;
             }
 
             boolean headOnly = "HEAD".equals(method);
-            servePath(out, rawTarget, decodedPath, headOnly);
+            servePath(out, rawTarget, decodedPath, headOnly, headersSent);
         } catch (Exception e) {
             log("Request error: " + e.getMessage());
-            if (out != null) {
+            if (out != null && !headersSent[0]) {
                 try {
-                    sendText(out, 500, "Internal Server Error", "Server error: " + e.getMessage());
+                    sendText(out, 500, "Internal Server Error", "Server error: " + e.getMessage(), headersSent);
                 } catch (Exception ignored) {
                 }
             }
@@ -169,6 +188,28 @@ public class LocalHttpServer {
         }
     }
 
+    /**
+     * RFC 3986 percent-decoding that preserves '+' literally instead of turning it into space.
+     */
+    static String decodeUriPath(String s) {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '%') {
+                if (i + 2 >= s.length()) throw new IllegalArgumentException("Incomplete percent escape");
+                int hi = Character.digit(s.charAt(i + 1), 16);
+                int lo = Character.digit(s.charAt(i + 2), 16);
+                if (hi < 0 || lo < 0) throw new IllegalArgumentException("Invalid hex in percent escape");
+                baos.write((hi << 4) | lo);
+                i += 2;
+            } else {
+                byte[] utf8 = String.valueOf(c).getBytes(StandardCharsets.UTF_8);
+                baos.write(utf8, 0, utf8.length);
+            }
+        }
+        return new String(baos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
     private static class DocEntry {
         final String docId;
         final String name;
@@ -178,14 +219,14 @@ public class LocalHttpServer {
 
         DocEntry(String docId, String name, String mime, long size) {
             this.docId = docId;
-            this.name = name;
-            this.mime = mime;
+            this.name = name != null ? name : "";
+            this.mime = mime != null ? mime : "";
             this.size = size;
-            this.isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
+            this.isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(this.mime);
         }
     }
 
-    private void servePath(OutputStream out, String rawPath, String path, boolean headOnly) throws IOException {
+    private void servePath(OutputStream out, String rawPath, String path, boolean headOnly, boolean[] headersSent) throws IOException {
         String rootId = DocumentsContract.getTreeDocumentId(treeUri);
         String clean = path;
         while (clean.startsWith("/")) clean = clean.substring(1);
@@ -201,7 +242,7 @@ public class LocalHttpServer {
                 DocEntry child = findChild(currentId, seg);
                 if (child == null) {
                     log("404 /" + clean);
-                    sendText(out, 404, "Not Found", "404 Not Found: /" + clean);
+                    sendText(out, 404, "Not Found", "404 Not Found: /" + clean, headersSent);
                     return;
                 }
                 currentId = child.docId;
@@ -211,11 +252,12 @@ public class LocalHttpServer {
 
         if (currentEntry.isDir) {
             if (!clean.isEmpty() && !rawPath.endsWith("/")) {
-                String loc = rawPath + "/";
+                String loc = rawPath.replace("\r", "").replace("\n", "") + "/";
                 String headers = "HTTP/1.1 301 Moved Permanently\r\n"
                         + "Location: " + loc + "\r\n"
                         + "Content-Length: 0\r\n"
                         + "Connection: close\r\n\r\n";
+                headersSent[0] = true;
                 out.write(headers.getBytes(StandardCharsets.UTF_8));
                 out.flush();
                 return;
@@ -223,16 +265,16 @@ public class LocalHttpServer {
             DocEntry indexFile = findChild(currentId, "index.html");
             if (indexFile != null && !indexFile.isDir) {
                 log("200 /" + (clean.isEmpty() ? "index.html" : clean + "/index.html"));
-                streamDoc(out, indexFile, headOnly);
+                streamDoc(out, indexFile, headOnly, headersSent);
                 return;
             }
             log("200 DIR /" + clean);
-            sendDirectoryListing(out, currentId, clean.isEmpty() ? "/" : "/" + clean + "/", headOnly);
+            sendDirectoryListing(out, currentId, clean.isEmpty() ? "/" : "/" + clean + "/", headOnly, headersSent);
             return;
         }
 
         log("200 /" + clean);
-        streamDoc(out, currentEntry, headOnly);
+        streamDoc(out, currentEntry, headOnly, headersSent);
     }
 
     private DocEntry findChild(String parentDocId, String targetName) {
@@ -248,7 +290,8 @@ public class LocalHttpServer {
             while (c.moveToNext()) {
                 String name = c.getString(1);
                 if (targetName.equals(name)) {
-                    return new DocEntry(c.getString(0), name, c.getString(2), c.getLong(3));
+                    long size = c.isNull(3) ? -1L : c.getLong(3);
+                    return new DocEntry(c.getString(0), name, c.getString(2), size);
                 }
             }
         } catch (Exception e) {
@@ -269,7 +312,10 @@ public class LocalHttpServer {
         try (Cursor c = context.getContentResolver().query(childrenUri, projection, null, null, null)) {
             if (c != null) {
                 while (c.moveToNext()) {
-                    list.add(new DocEntry(c.getString(0), c.getString(1), c.getString(2), c.getLong(3)));
+                    String name = c.getString(1);
+                    if (name == null || name.isEmpty()) continue;
+                    long size = c.isNull(3) ? 0L : c.getLong(3);
+                    list.add(new DocEntry(c.getString(0), name, c.getString(2), size));
                 }
             }
         } catch (Exception e) {
@@ -282,32 +328,49 @@ public class LocalHttpServer {
         return list;
     }
 
-    private void streamDoc(OutputStream out, DocEntry entry, boolean headOnly) throws IOException {
+    private void streamDoc(OutputStream out, DocEntry entry, boolean headOnly, boolean[] headersSent) throws IOException {
         Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.docId);
         String contentType = guessMime(entry.name, entry.mime);
-        InputStream in = context.getContentResolver().openInputStream(docUri);
-        if (in == null) {
-            sendText(out, 500, "Internal Server Error", "Cannot open file");
-            return;
-        }
-        try {
+
+        if (headOnly) {
             StringBuilder headers = new StringBuilder();
             headers.append("HTTP/1.1 200 OK\r\n");
             headers.append("Content-Type: ").append(contentType).append("\r\n");
-            if (entry.size > 0) {
+            if (entry.size >= 0) {
                 headers.append("Content-Length: ").append(entry.size).append("\r\n");
             }
             headers.append("Accept-Ranges: none\r\n");
             headers.append("Access-Control-Allow-Origin: *\r\n");
             headers.append("Cache-Control: no-cache\r\n");
             headers.append("Connection: close\r\n\r\n");
+            headersSent[0] = true;
             out.write(headers.toString().getBytes(StandardCharsets.UTF_8));
-            if (!headOnly) {
-                byte[] buf = new byte[16384];
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    out.write(buf, 0, n);
-                }
+            out.flush();
+            return;
+        }
+
+        InputStream in = context.getContentResolver().openInputStream(docUri);
+        if (in == null) {
+            sendText(out, 500, "Internal Server Error", "Cannot open file", headersSent);
+            return;
+        }
+        try {
+            StringBuilder headers = new StringBuilder();
+            headers.append("HTTP/1.1 200 OK\r\n");
+            headers.append("Content-Type: ").append(contentType).append("\r\n");
+            if (entry.size >= 0) {
+                headers.append("Content-Length: ").append(entry.size).append("\r\n");
+            }
+            headers.append("Accept-Ranges: none\r\n");
+            headers.append("Access-Control-Allow-Origin: *\r\n");
+            headers.append("Cache-Control: no-cache\r\n");
+            headers.append("Connection: close\r\n\r\n");
+            headersSent[0] = true;
+            out.write(headers.toString().getBytes(StandardCharsets.UTF_8));
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
             }
             out.flush();
         } finally {
@@ -315,7 +378,7 @@ public class LocalHttpServer {
         }
     }
 
-    private void sendDirectoryListing(OutputStream out, String dirId, String displayPath, boolean headOnly) throws IOException {
+    private void sendDirectoryListing(OutputStream out, String dirId, String displayPath, boolean headOnly, boolean[] headersSent) throws IOException {
         List<DocEntry> entries = listChildren(dirId);
         StringBuilder html = new StringBuilder();
         html.append("<!doctype html><html><head><meta charset='utf-8'>")
@@ -344,17 +407,19 @@ public class LocalHttpServer {
                 + "Content-Type: text/html; charset=utf-8\r\n"
                 + "Content-Length: " + body.length + "\r\n"
                 + "Connection: close\r\n\r\n";
+        headersSent[0] = true;
         out.write(headers.getBytes(StandardCharsets.UTF_8));
         if (!headOnly) out.write(body);
         out.flush();
     }
 
-    private void sendText(OutputStream out, int code, String reason, String msg) throws IOException {
+    private void sendText(OutputStream out, int code, String reason, String msg, boolean[] headersSent) throws IOException {
         byte[] body = msg.getBytes(StandardCharsets.UTF_8);
         String headers = "HTTP/1.1 " + code + " " + reason + "\r\n"
                 + "Content-Type: text/plain; charset=utf-8\r\n"
                 + "Content-Length: " + body.length + "\r\n"
                 + "Connection: close\r\n\r\n";
+        headersSent[0] = true;
         out.write(headers.getBytes(StandardCharsets.UTF_8));
         out.write(body);
         out.flush();
@@ -375,6 +440,7 @@ public class LocalHttpServer {
     }
 
     private String formatSize(long b) {
+        if (b < 0) return "";
         if (b < 1024) return b + " B";
         if (b < 1048576) return String.format(Locale.US, "%.1f KB", b / 1024.0);
         return String.format(Locale.US, "%.1f MB", b / 1048576.0);

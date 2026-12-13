@@ -20,11 +20,11 @@ import java.net.InetAddress;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyPair;
-import java.security.KeyPairGenerator;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 
 public class TunnelManager {
     public interface Listener {
@@ -61,6 +61,13 @@ public class TunnelManager {
         return new File(new File(ctx.getFilesDir(), ".cloudflared"), "cert.pem");
     }
 
+    public static void cleanupSiteMeta(Context ctx, String siteId) {
+        if (siteId == null || siteId.isEmpty()) return;
+        new File(ctx.getFilesDir(), "named_" + siteId + ".json").delete();
+        new File(ctx.getCacheDir(), "creds_" + siteId + ".json").delete();
+        new File(ctx.getCacheDir(), "config_" + siteId + ".yml").delete();
+    }
+
     public static CertInfo loadCertInfo(Context ctx) {
         File f = getCertFile(ctx);
         if (!f.exists()) return null;
@@ -86,13 +93,11 @@ public class TunnelManager {
     }
 
     public static String[] createBrowserLoginSession() throws Exception {
-        // Matches official cloudflared token/transfer.go: 32-byte key, URL-safe base64 WITH '=' padding
         byte[] keyBytes = new byte[32];
         new SecureRandom().nextBytes(keyBytes);
         String tokenKey = Base64.encodeToString(keyBytes, Base64.URL_SAFE | Base64.NO_WRAP);
         String callback = "https://login.cloudflareaccess.org/" + tokenKey;
         String loginUrl = "https://dash.cloudflare.com/argotunnel?aud=&callback=" + URLEncoder.encode(callback, "UTF-8");
-        // For tunnel login (shouldEncrypt=false), cloudflared polls baseStoreURL + tokenKey directly (NO /transfer/)
         return new String[]{loginUrl, callback};
     }
 
@@ -104,7 +109,7 @@ public class TunnelManager {
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("User-Agent", "cloudflared/2025.11.0");
                 conn.setConnectTimeout(15000);
-                conn.setReadTimeout(45000); // Cloudflare loginhelper uses long-polling
+                conn.setReadTimeout(45000);
                 int code = conn.getResponseCode();
                 if (code == 200) {
                     String body = readAll(conn.getInputStream());
@@ -144,7 +149,7 @@ public class TunnelManager {
                     String accountTag;
                     String secret;
 
-                    String cleanDomain = customDomain == null ? "" : customDomain.trim().toLowerCase()
+                    String cleanDomain = customDomain == null ? "" : customDomain.trim().toLowerCase(Locale.US)
                             .replaceFirst("^https?://", "").replaceAll("/.*$", "");
 
                     if (!cleanDomain.isEmpty()) {
@@ -167,6 +172,8 @@ public class TunnelManager {
                         accountTag = quick[2];
                         secret = quick[3];
                     }
+
+                    if (stopped) break;
 
                     String publicUrl = "https://" + hostname;
                     File credsFile = new File(context.getCacheDir(), "creds_" + siteId + ".json");
@@ -193,7 +200,6 @@ public class TunnelManager {
                         edgeIps.add("198.41.192.107:7844");
                     }
 
-                    // Low-battery optimization: --ha-connections 1 + --protocol http2 cuts idle radio wakeups by 75%
                     List<String> cmd = new ArrayList<>();
                     cmd.add(binary.getAbsolutePath());
                     cmd.add("tunnel");
@@ -214,15 +220,22 @@ public class TunnelManager {
                     cmd.add("run");
                     cmd.add(tunnelId);
 
+                    if (stopped) break;
+
                     listener.onStatus("Connecting...");
                     ProcessBuilder pb = new ProcessBuilder(cmd);
                     pb.directory(context.getCacheDir());
                     pb.redirectErrorStream(true);
                     pb.environment().put("HOME", context.getFilesDir().getAbsolutePath());
-                    process = pb.start();
+                    Process started = pb.start();
+                    if (stopped) {
+                        started.destroyForcibly();
+                        break;
+                    }
+                    process = started;
 
                     boolean connected = false;
-                    try (BufferedReader br = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(started.getInputStream(), StandardCharsets.UTF_8))) {
                         String line;
                         while ((line = br.readLine()) != null && !stopped) {
                             listener.onLog("[cf] " + line);
@@ -234,7 +247,7 @@ public class TunnelManager {
                             }
                         }
                     }
-                    process.waitFor();
+                    started.waitFor();
                 } catch (Exception e) {
                     listener.onLog("[cf-err] " + e.getMessage());
                     if (!stopped && !reconnectRequested) {
@@ -250,7 +263,7 @@ public class TunnelManager {
                     }
                     backoffSec = Math.min(backoffSec * 2, 30);
                 } else {
-                    listener.onStatus("Network changed — reconnecting...");
+                    listener.onStatus("Network changed - reconnecting...");
                     try {
                         Thread.sleep(1500);
                     } catch (InterruptedException ignored) {
@@ -263,15 +276,26 @@ public class TunnelManager {
     public void triggerReconnect() {
         if (stopped) return;
         reconnectRequested = true;
-        Process p = process;
-        if (p != null) p.destroy();
+        killProcess(process);
     }
 
     public void stop() {
         stopped = true;
         Process p = process;
         process = null;
-        if (p != null) p.destroy();
+        killProcess(p);
+    }
+
+    private static void killProcess(Process p) {
+        if (p == null) return;
+        p.destroy();
+        try {
+            if (!p.waitFor(1000, TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+            }
+        } catch (InterruptedException ignored) {
+            p.destroyForcibly();
+        }
     }
 
     private String[] provisionQuickTunnel() throws Exception {
@@ -303,7 +327,6 @@ public class TunnelManager {
         String tunnelName = "ms-" + hostname.replaceAll("[^a-z0-9-]", "-");
         if (tunnelName.length() > 45) tunnelName = tunnelName.substring(0, 45);
 
-        // Reuse cached credentials if already provisioned for this site & domain
         File savedMeta = new File(context.getFilesDir(), "named_" + siteId + ".json");
         if (savedMeta.exists()) {
             try (FileInputStream fis = new FileInputStream(savedMeta)) {
@@ -319,12 +342,10 @@ public class TunnelManager {
             }
         }
 
-        // Generate 32-byte random tunnel secret
         byte[] rawSecret = new byte[32];
         new SecureRandom().nextBytes(rawSecret);
         String secretB64 = Base64.encodeToString(rawSecret, Base64.NO_WRAP);
 
-        // Create new Named Tunnel via Cloudflare REST API
         String uniqueName = tunnelName + "-" + (System.currentTimeMillis() % 10000);
         JSONObject createBody = new JSONObject();
         createBody.put("name", uniqueName);
@@ -340,7 +361,6 @@ public class TunnelManager {
         String tunnelId = createResp.getJSONObject("result").getString("id");
         String targetCname = tunnelId + ".cfargotunnel.com";
 
-        // Create or update proxied CNAME DNS record on the authorized zone
         if (cert.zoneId != null && !cert.zoneId.isEmpty()) {
             listener.onStatus("Updating DNS CNAME for " + hostname + "...");
             JSONObject dnsList = cfApi(
@@ -375,7 +395,6 @@ public class TunnelManager {
             }
         }
 
-        // Persist tunnel credentials for instant reuse across restarts
         JSONObject toSave = new JSONObject();
         toSave.put("hostname", hostname);
         toSave.put("tunnelId", tunnelId);

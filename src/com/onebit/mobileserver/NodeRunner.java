@@ -17,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 public class NodeRunner {
     public interface LogListener {
@@ -59,6 +60,7 @@ public class NodeRunner {
                 appendLog(listener, "[INFO] Syncing folder to local Node runtime...");
                 String rootId = DocumentsContract.getTreeDocumentId(treeUri);
                 syncTree(rootId, workDir);
+                if (stopped) return;
 
                 File entry = resolveEntryFile(workDir);
                 if (entry == null || !entry.exists()) {
@@ -67,6 +69,7 @@ public class NodeRunner {
                     return;
                 }
 
+                if (stopped) return;
                 appendLog(listener, "[INFO] Starting node " + entry.getName() + " on PORT=" + port);
                 ProcessBuilder pb = new ProcessBuilder(nodeExec.getAbsolutePath(), entry.getAbsolutePath());
                 pb.directory(workDir);
@@ -79,14 +82,20 @@ public class NodeRunner {
                 env.put("TMPDIR", context.getCacheDir().getAbsolutePath());
                 env.put("NODE_ENV", "production");
 
-                process = pb.start();
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                Process started = pb.start();
+                if (stopped) {
+                    started.destroyForcibly();
+                    return;
+                }
+                process = started;
+
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(started.getInputStream(), StandardCharsets.UTF_8))) {
                     String line;
                     while ((line = br.readLine()) != null && !stopped) {
                         appendLog(listener, line);
                     }
                 }
-                int code = process.waitFor();
+                int code = started.waitFor();
                 if (!stopped) {
                     appendLog(listener, "[EXIT] Node exited with code " + code);
                     listener.onExit(code);
@@ -104,7 +113,22 @@ public class NodeRunner {
         stopped = true;
         Process p = process;
         process = null;
-        if (p != null) p.destroy();
+        if (p != null) {
+            p.destroy();
+            try {
+                if (!p.waitFor(1200, TimeUnit.MILLISECONDS)) {
+                    p.destroyForcibly();
+                }
+            } catch (InterruptedException ignored) {
+                p.destroyForcibly();
+            }
+        }
+    }
+
+    public static void cleanupSiteDir(Context ctx, String siteId) {
+        if (siteId == null || siteId.isEmpty()) return;
+        File workDir = new File(new File(ctx.getFilesDir(), "node_sites"), siteId);
+        if (workDir.exists()) deleteRecursive(workDir);
     }
 
     public synchronized String getLogsText() {
@@ -151,6 +175,7 @@ public class NodeRunner {
     }
 
     private void syncTree(String parentDocId, File destDir) throws Exception {
+        if (stopped) return;
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
         String[] proj = new String[]{
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -161,11 +186,12 @@ public class NodeRunner {
         try (Cursor c = context.getContentResolver().query(childrenUri, proj, null, null, null)) {
             if (c == null) return;
             while (c.moveToNext()) {
+                if (stopped) return;
                 String docId = c.getString(0);
                 String name = c.getString(1);
                 String mime = c.getString(2);
-                long size = c.getLong(3);
-                if (name == null || name.equals(".git")) continue;
+                long size = c.isNull(3) ? -1L : c.getLong(3);
+                if (name == null || name.isEmpty() || name.equals(".git")) continue;
                 File target = new File(destDir, name);
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                     target.mkdirs();
@@ -180,7 +206,10 @@ public class NodeRunner {
                         if (in != null) {
                             byte[] buf = new byte[16384];
                             int n;
-                            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                            while ((n = in.read(buf)) != -1) {
+                                if (stopped) return;
+                                out.write(buf, 0, n);
+                            }
                         }
                     }
                 }

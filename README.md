@@ -7,7 +7,7 @@ Built as a personal hobby project to host static folders and lightweight Node.js
 ![Platform](https://img.shields.io/badge/Platform-Android%20ARM64-3DDC84?style=flat-square)
 ![Language](https://img.shields.io/badge/Language-Java%20%2F%20C%2B%2B-orange?style=flat-square)
 ![Runtime](https://img.shields.io/badge/Node.js-v18.20.4-339933?style=flat-square)
-![Release](https://img.shields.io/badge/Release-v2.1.0-blue?style=flat-square)
+![Release](https://img.shields.io/badge/Release-v2.2.0-blue?style=flat-square)
 
 ---
 
@@ -53,7 +53,7 @@ mobile-server-apk/
 
 ## Download & Installation
 
-1. Download the latest signed ARM64 APK from the [Releases](https://github.com/Roshan-Ingle/mobile-server-apk/releases/latest) page (`Mobile-Server.apk`, v2.1.0).
+1. Download the latest signed ARM64 APK from the [Releases](https://github.com/Roshan-Ingle/mobile-server-apk/releases/latest) page (`Mobile-Server.apk`, v2.2.0).
 2. Install the APK on an Android ARM64 device (allow installation from unknown sources if prompted).
 3. Tap **+ Add Site**, pick a static folder or a Node.js project folder, and toggle the site ON.
 4. For 24/7 operation on OEM skins (such as vivo Funtouch OS or MIUI), set battery usage to **Unrestricted** and allow **Background Autostart** in Android App Settings.
