@@ -59,12 +59,12 @@ jobs:
             --output-apk /tmp/ms/Mobile-Server.apk
           ls -lh /tmp/ms/Mobile-Server.apk
 
-      - name: Publish GitHub Release v2.2.0
+      - name: Publish GitHub Release v2.2.1
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete v2.2.0 --yes 2>/dev/null || true
-          git push origin :refs/tags/v2.2.0 2>/dev/null || true
-          gh release create v2.2.0 /tmp/ms/Mobile-Server.apk \
-            --title "Mobile Server v2.2.0" \
+          gh release delete v2.2.1 --yes 2>/dev/null || true
+          git push origin :refs/tags/v2.2.1 2>/dev/null || true
+          gh release create v2.2.1 /tmp/ms/Mobile-Server.apk \
+            --title "Mobile Server v2.2.1" \
             --notes "Material 3 UI, Multi-Site & Multi-Tunnel, Custom Domains via Browser Redirect Login, Native Node.js v18.20.4 runtime, Low-Power HTTP/2 (--ha-connections 1), and 24/7 Dynamic-IP auto-reconnect + Boot auto-start."

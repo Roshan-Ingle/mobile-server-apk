@@ -186,8 +186,8 @@ def main():
             "--java", str(gen_java),
             "--min-sdk-version", "24",
             "--target-sdk-version", str(target_sdk),
-            "--version-code", "5",
-            "--version-name", "2.2.0",
+            "--version-code", "6",
+            "--version-name", "2.2.1",
             "--auto-add-overlay",
             str(compiled_res),
         ])

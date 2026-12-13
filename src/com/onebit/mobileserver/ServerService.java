@@ -24,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class ServerService extends Service {
     public static final String ACTION_START_SITE = "com.onebit.mobileserver.START_SITE";
     public static final String ACTION_STOP_SITE = "com.onebit.mobileserver.STOP_SITE";
+    public static final String ACTION_DELETE_SITE = "com.onebit.mobileserver.DELETE_SITE";
     public static final String ACTION_STOP_ALL = "com.onebit.mobileserver.STOP_ALL";
     public static final String ACTION_START_ALL_AUTO = "com.onebit.mobileserver.START_ALL_AUTO";
     public static final String EXTRA_SITE_ID = "site_id";
@@ -127,6 +128,23 @@ public class ServerService extends Service {
             updateNotification();
             return START_STICKY;
         }
+        if (ACTION_DELETE_SITE.equals(action)) {
+            String siteId = intent.getStringExtra(EXTRA_SITE_ID);
+            stopSite(siteId);
+            if (siteId != null) {
+                RUNTIMES.remove(siteId);
+                NodeRunner.cleanupSiteDir(this, siteId);
+                TunnelManager.cleanupSiteMeta(this, siteId);
+            }
+            emitUpdate();
+            if (countRunning() == 0) {
+                stopForeground(true);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            updateNotification();
+            return START_STICKY;
+        }
         return START_STICKY;
     }
 
@@ -177,8 +195,13 @@ public class ServerService extends Service {
                             rt.tunnelManager.stop();
                             rt.tunnelManager = null;
                         }
-                        updateNotification();
                         emitUpdate();
+                        if (countRunning() == 0) {
+                            stopForeground(true);
+                            stopSelf();
+                        } else {
+                            updateNotification();
+                        }
                     }
                 }
             });

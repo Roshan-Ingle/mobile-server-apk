@@ -423,20 +423,24 @@ public class MainActivity extends Activity {
                 .setTitle("Delete " + site.name + "?")
                 .setMessage("This stops the site and removes its local config and cached files.")
                 .setPositiveButton("Delete", (d, w) -> {
-                    if (isRunning) {
-                        Intent stop = new Intent(this, ServerService.class);
-                        stop.setAction(ServerService.ACTION_STOP_SITE);
-                        stop.putExtra(ServerService.EXTRA_SITE_ID, site.id);
-                        try {
-                            startService(stop);
-                        } catch (Exception ignored) {
-                        }
-                    }
                     sites.remove(site);
                     SiteConfig.saveAll(this, sites);
-                    ServerService.RUNTIMES.remove(site.id);
-                    NodeRunner.cleanupSiteDir(this, site.id);
-                    TunnelManager.cleanupSiteMeta(this, site.id);
+                    if (isRunning) {
+                        Intent del = new Intent(this, ServerService.class);
+                        del.setAction(ServerService.ACTION_DELETE_SITE);
+                        del.putExtra(ServerService.EXTRA_SITE_ID, site.id);
+                        try {
+                            startService(del);
+                        } catch (Exception ignored) {
+                            ServerService.RUNTIMES.remove(site.id);
+                            NodeRunner.cleanupSiteDir(this, site.id);
+                            TunnelManager.cleanupSiteMeta(this, site.id);
+                        }
+                    } else {
+                        ServerService.RUNTIMES.remove(site.id);
+                        NodeRunner.cleanupSiteDir(this, site.id);
+                        TunnelManager.cleanupSiteMeta(this, site.id);
+                    }
                     renderSites();
                 })
                 .setNegativeButton("Cancel", null)
