@@ -119,8 +119,8 @@ def main():
         manifest_xml = """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.onebit.mobileserver"
-    android:versionCode="5"
-    android:versionName="2.2.0">
+    android:versionCode="6"
+    android:versionName="2.2.1">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
